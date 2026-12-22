@@ -2,7 +2,7 @@ use glob::glob;
 use ksni::{self, MenuItem, Tray, TrayService};
 use notify_rust::{Notification, Urgency};
 use razer_tray::{
-    apply_debounce, apply_sleep_detection, extract_persistent_id, format_device_label,
+    apply_debounce, apply_sleep_detection, extract_persistent_id, format_device_label, is_poll_due,
     parse_persisted_selection, DEFAULT_DEVICE_NAME,
 };
 use std::collections::HashSet;
@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const SYSFS_DRIVERS: &[&str] = &["razermouse", "razerkbd"];
 const POLL_INTERVAL_SECS: u64 = 5;
@@ -60,6 +60,8 @@ struct DeviceState {
     name: Option<String>,
     low_notified: bool,
     last_raw_level: Option<u8>,
+    failed_reads: u8,
+    last_poll: Instant,
 }
 
 struct MultiState {
@@ -347,7 +349,8 @@ fn discover() -> Vec<DiscoveredDevice> {
             if !path.join("device_type").exists() {
                 continue;
             }
-            match fs::read_to_string(&charge_level_path) {
+            // Open without reading: a read would send a USB request to the device.
+            match fs::File::open(&charge_level_path) {
                 Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
                     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("?");
                     let warned = PERM_WARNED.get_or_init(|| Mutex::new(HashSet::new()));
@@ -558,6 +561,8 @@ fn main() {
                 name,
                 low_notified: false,
                 last_raw_level: level,
+                failed_reads: u8::from(level.is_none()),
+                last_poll: Instant::now(),
             }
         })
         .collect();
@@ -611,8 +616,9 @@ fn main() {
         }
     });
 
+    let poll_interval = Duration::from_secs(POLL_INTERVAL_SECS);
     loop {
-        thread::sleep(Duration::from_secs(POLL_INTERVAL_SECS));
+        thread::sleep(poll_interval);
 
         let discovered = discover();
 
@@ -654,6 +660,8 @@ fn main() {
                     name,
                     low_notified: false,
                     last_raw_level: level,
+                    failed_reads: u8::from(level.is_none()),
+                    last_poll: Instant::now(),
                 });
                 changed = true;
             }
@@ -699,16 +707,26 @@ fn main() {
 
         let mut pending_notifies: Vec<(u8, String)> = Vec::new();
         for d in s.devices.iter_mut() {
-            let prev_level = d.level;
-            let prev_charging = d.charging;
-            let prev_name = d.name.clone();
-
-            let (raw_level, charging) = read_battery_for(d.driver, &d.sysfs_id);
             if d.name.is_none() {
                 if let Some(n) = read_device_name_for(d.driver, &d.sysfs_id) {
                     d.name = Some(n);
+                    changed = true;
                 }
             }
+
+            if !is_poll_due(d.failed_reads, d.last_poll.elapsed(), poll_interval) {
+                continue;
+            }
+
+            let prev_level = d.level;
+            let prev_charging = d.charging;
+
+            let (raw_level, charging) = read_battery_for(d.driver, &d.sysfs_id);
+            d.last_poll = Instant::now();
+            d.failed_reads = match raw_level {
+                Some(_) => 0,
+                None => d.failed_reads.saturating_add(1),
+            };
 
             let post_sleep = apply_sleep_detection(raw_level, prev_level, charging);
             if raw_level.is_none() && post_sleep.is_some() {
@@ -741,7 +759,7 @@ fn main() {
                 }
             }
 
-            if d.level != prev_level || d.charging != prev_charging || d.name != prev_name {
+            if d.level != prev_level || d.charging != prev_charging {
                 changed = true;
             }
         }

@@ -14,7 +14,7 @@ Reads directly from kernel sysfs (the `openrazer-driver-dkms` module) without de
 - Selection persisted across restarts (`$XDG_CONFIG_HOME/razer-tray/selected_device`)
 - Standard freedesktop fallback icons: `battery-full`, `battery-good`, `battery-medium`, `battery-low`, `battery-caution`, `battery-full-charging`, `battery-missing`
 - `Critical` notification at <= 20% **per device**, independent of the selected one (once per discharge cycle)
-- 5-second polling (the tray only refreshes on a real state change)
+- 5-second polling, once a minute while a device is asleep (the tray only refreshes on a real state change)
 
 ## Requirements
 
@@ -149,11 +149,13 @@ razer-tray --verbose    # with info logs to stdout
 
 ## Configuration
 
-Parameters live as constants at the top of `src/main.rs`:
+Parameters live as constants at the top of `src/main.rs` and `src/lib.rs`:
 
 | Constant | Value | Purpose |
 |---|---|---|
 | `POLL_INTERVAL_SECS` | 5 | sysfs poll interval in seconds |
+| `SLEEPING_POLL_INTERVAL_SECS` | 60 | battery poll interval for a sleeping device, in seconds |
+| `SLEEP_CONFIRM_READS` | 2 | failed battery reads in a row before a device counts as asleep |
 | `LOW_BATTERY_THRESHOLD` | 20 | low-battery notification threshold, % |
 | `SLEEP_DETECTION_MIN_DROP` | 5 | minimum delta (%) used to recognise "device asleep, sysfs returned 0" |
 | `SYSFS_DRIVERS` | `["razermouse", "razerkbd"]` | which openrazer drivers to scan |

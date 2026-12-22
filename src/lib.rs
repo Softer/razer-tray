@@ -1,4 +1,8 @@
+use std::time::Duration;
+
 pub const SLEEP_DETECTION_MIN_DROP: u8 = 5;
+pub const SLEEP_CONFIRM_READS: u8 = 2;
+pub const SLEEPING_POLL_INTERVAL_SECS: u64 = 60;
 pub const DEFAULT_DEVICE_NAME: &str = "Razer Device";
 
 pub fn extract_persistent_id(sysfs_id: &str) -> Option<String> {
@@ -9,6 +13,18 @@ pub fn extract_persistent_id(sysfs_id: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+/// Every battery read of a sleeping device makes the driver log a timeout, so
+/// such a device is polled less often. A single failed read is not enough to
+/// call it asleep: that also happens right after the receiver is plugged in.
+pub fn is_poll_due(failed_reads: u8, since_last_poll: Duration, poll_interval: Duration) -> bool {
+    let interval = if failed_reads >= SLEEP_CONFIRM_READS {
+        Duration::from_secs(SLEEPING_POLL_INTERVAL_SECS)
+    } else {
+        poll_interval
+    };
+    since_last_poll >= interval
 }
 
 pub fn apply_sleep_detection(

@@ -1,4 +1,41 @@
-use razer_tray::{apply_debounce, apply_sleep_detection, format_device_label};
+use razer_tray::{apply_debounce, apply_sleep_detection, format_device_label, is_poll_due};
+use std::time::Duration;
+
+const TICK: Duration = Duration::from_secs(5);
+
+/// Replays the main loop for one device. `reads` holds the outcome of each
+/// battery read, the first one being the read at discovery. Returns, per tick,
+/// whether the device was read and the displayed level.
+fn replay(reads: &[Option<u8>], ticks: u32) -> Vec<(bool, Option<u8>)> {
+    let mut reads = reads.iter().copied();
+    let mut level = reads.next().expect("discovery read");
+    let mut last_raw = level;
+    let mut failed_reads = u8::from(level.is_none());
+    let mut since_last_poll = Duration::ZERO;
+    let mut out = Vec::new();
+    for _ in 0..ticks {
+        since_last_poll += TICK;
+        let due = is_poll_due(failed_reads, since_last_poll, TICK);
+        if due {
+            let raw = reads.next().expect("more reads than expected");
+            since_last_poll = Duration::ZERO;
+            failed_reads = if raw.is_none() { failed_reads + 1 } else { 0 };
+            let post_sleep = apply_sleep_detection(raw, level, false);
+            level = apply_debounce(post_sleep, level, last_raw);
+            last_raw = post_sleep;
+        }
+        out.push((due, level));
+    }
+    out
+}
+
+fn read_ticks(replayed: &[(bool, Option<u8>)]) -> Vec<usize> {
+    (1..)
+        .zip(replayed)
+        .filter(|(_, (due, _))| *due)
+        .map(|(tick, _)| tick)
+        .collect()
+}
 
 #[test]
 fn sleep_detection_keeps_prev_on_none() {
@@ -113,4 +150,65 @@ fn format_label_handles_all_cases() {
         "Razer Device: 50%",
         "missing name falls back to DEFAULT_DEVICE_NAME"
     );
+}
+
+#[test]
+fn poll_due_every_tick_while_awake() {
+    assert!(is_poll_due(0, TICK, TICK));
+    assert!(
+        !is_poll_due(0, Duration::ZERO, TICK),
+        "a device read at discovery is not read again in the same tick"
+    );
+}
+
+#[test]
+fn poll_due_next_tick_after_single_failed_read() {
+    assert!(
+        is_poll_due(1, TICK, TICK),
+        "one failed read may be a glitch or a receiver still starting up"
+    );
+}
+
+#[test]
+fn poll_due_once_a_minute_while_asleep() {
+    for failed_reads in [2, 3, u8::MAX] {
+        assert!(!is_poll_due(failed_reads, TICK, TICK));
+        assert!(!is_poll_due(failed_reads, Duration::from_secs(59), TICK));
+        assert!(is_poll_due(failed_reads, Duration::from_secs(60), TICK));
+    }
+}
+
+#[test]
+fn sleeping_device_keeps_level_and_is_read_once_a_minute() {
+    let replayed = replay(&[Some(50), None, None, None, None], 26);
+    assert_eq!(read_ticks(&replayed), [1, 2, 14, 26]);
+    assert!(replayed.iter().all(|&(_, level)| level == Some(50)));
+}
+
+#[test]
+fn new_level_after_wake_is_confirmed_on_next_tick() {
+    let replayed = replay(&[Some(50), None, None, Some(48), Some(48)], 15);
+    assert_eq!(read_ticks(&replayed), [1, 2, 14, 15]);
+    assert_eq!(replayed[13].1, Some(50), "first new reading is held back");
+    assert_eq!(replayed[14].1, Some(48), "confirmed 5 seconds later");
+}
+
+#[test]
+fn device_asleep_at_startup_shows_level_on_first_good_read() {
+    let replayed = replay(&[None, None, Some(80)], 13);
+    assert_eq!(read_ticks(&replayed), [1, 13]);
+    assert_eq!(replayed[11].1, None);
+    assert_eq!(replayed[12].1, Some(80));
+}
+
+#[test]
+fn failed_read_at_startup_recovers_on_next_tick() {
+    let replayed = replay(&[None, Some(80)], 1);
+    assert_eq!(replayed, [(true, Some(80))]);
+}
+
+#[test]
+fn near_empty_device_still_drops_after_two_failed_reads() {
+    let replayed = replay(&[Some(3), None, None], 2);
+    assert_eq!(replayed, [(true, Some(3)), (true, None)]);
 }
