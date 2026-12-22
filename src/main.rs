@@ -299,7 +299,7 @@ fn load_png(path: &Path) -> Result<ksni::Icon, String> {
     }
 
     let mut argb = Vec::with_capacity(buf.len());
-    for px in buf.chunks_exact(4) {
+    for px in buf.as_chunks::<4>().0 {
         argb.extend_from_slice(&[px[3], px[0], px[1], px[2]]);
     }
 
